@@ -1,92 +1,203 @@
-// A working token-radar-01 entry (Node 22, standard library only).
+// Token radar entrypoint, v4 (Node 22, standard library only).
 //
-// The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
-// scores every pre-token protocol with the comparables model in lib/model.ts, writes the
-// ranked board to /output/board.json, and copies this repository's dashboard/ and screenshots/
-// to /output. Last, it writes /output/dossier.json, the summary the judge reads, with the
-// vendored make.fun library.
+// Reads the sealed snapshot, fits the peer model on the protocols whose
+// token already trades (a log-scale regression for the value a token would
+// carry if launched) and the token-odds model on all 758 protocols (a
+// logistic regression for the odds a protocol records a token at all), ranks
+// every rankable pre-token protocol by the expected value — value if launched
+// times fitted odds — and writes the board, the dashboard's data (with a
+// verdict and the nearest traded peers for every row), the dashboard and
+// screenshots, and the dossier the judge reads.
 //
-// The dashboard is a static page, no framework and no network: dashboard/index.html,
-// dashboard/app.css and dashboard/app.js read /output/data.js, which this program writes
-// from the same board. The page recomputes each row's implied value from the multiples the
-// model publishes, so the screenshots and the code show the same arithmetic.
+//   node main.ts --input <snapshot.json|dir> --output <dir>
 //
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+// Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output, and the
+// input defaults to the sealed /input directory. The valuation itself lives
+// in lib/valuation.ts: the same snapshot always yields the same fits, the
+// same board and the same implied values. The program writes only under the
+// output directory it is given, and never deletes that directory itself.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
-import { buildDossier } from './vendor/makefun-board.ts';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import {
+  boardProblem, dataScript, fitLogistic, fitPeers, oddsCategories, pageData,
+  rankBoard, readSnap, toBoardRows,
+} from './lib/valuation.ts';
+import type { BoardRow, LiveRow, LogisticModel, PageData, PeerFit, Scored, Snap } from './lib/valuation.ts';
+import { farmSteps } from './lib/farm.ts';
+import { nearestPeers, verdictFor } from './lib/verdict.ts';
+import * as dossierLib from './vendor/makefun-board.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
+const root = decodeURIComponent(new URL('.', import.meta.url).pathname);
+const TEXT_CAP = 65_536;
 
-/** The scorer's own caps (reference/gate.json): the text cap shapes the bytes, the rest refuse. */
-const TEXT_MAX_BYTES = 65_536;
-const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
-const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+/** The page payload plus the detail view's verdicts and peer tables. */
+export type EnrichedPageData = PageData & {
+  verdicts: Record<string, string>;
+  peers: Record<string, LiveRow[]>;
+};
 
-/** --name <value> out of the arguments, or the fallback. */
-function arg(name: string, fallback: string): string {
-  const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
-  const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+/** One run's summary, for the report printed at the end. */
+interface RunSummary {
+  outDir: string;
+  snap: Snap;
+  fit: PeerFit;
+  board: BoardRow[];
+  dossierBytes: number;
+  pageFiles: number;
+  shots: number;
 }
 
-const inputArg = arg('input', '/input');
-const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
-}
-const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
-
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot);
-if (issue !== null) {
-  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
-  process.exit(1);
+/** Pick `--flag value` or `--flag=value` out of the arguments, else a fallback. */
+function flagValue(argv: string[], flag: string, fallback: string): string {
+  const bare = argv.indexOf(`--${flag}`);
+  if (bare >= 0 && bare + 1 < argv.length) return argv[bare + 1]!;
+  const joined = argv.find((a) => a.startsWith(`--${flag}=`));
+  if (joined !== undefined) return joined.slice(flag.length + 3);
+  return fallback;
 }
 
-mkdirSync(out, { recursive: true });
-writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
+function fail(message: string): never {
+  process.stderr.write(`token radar: ${message}\n`);
+  process.exit(1) as never;
+}
 
-/** Copy one directory's regular files into `to`, skipping names that start with a dot. */
-function copyFiles(from: string, to: string): string[] {
-  if (!existsSync(from)) return [];
-  mkdirSync(to, { recursive: true });
-  const copied: string[] = [];
-  for (const name of readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const path = join(from, name);
-    if (!statSync(path).isFile()) continue;
-    copyFileSync(path, join(to, name));
-    copied.push(name);
+/** The snapshot file a `--input` value points at, file or directory. */
+function snapshotFile(inputGiven: string): string {
+  return inputGiven.endsWith('.json') ? inputGiven : path.join(inputGiven, 'snapshot.json');
+}
+
+/** Copy a directory's files into another, skipping dot-names, recursing. */
+function copyTree(from: string, to: string): string[] {
+  if (!fs.existsSync(from)) return [];
+  fs.mkdirSync(to, { recursive: true });
+  const taken: string[] = [];
+  for (const name of fs.readdirSync(from)) {
+    if (name[0] === '.') continue;
+    const src = path.join(from, name);
+    const dst = path.join(to, name);
+    const stat = fs.statSync(src);
+    if (stat.isDirectory()) {
+      taken.push(...copyTree(src, dst));
+    } else if (stat.isFile()) {
+      fs.copyFileSync(src, dst);
+      taken.push(name);
+    }
   }
-  return copied;
+  return taken;
 }
 
-copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
+/**
+ * The page payload for a scored board: the valuation's page data plus one
+ * verdict and one nearest-peers table per row, keyed by slug.
+ */
+function buildPageData(snap: Snap, fit: PeerFit, scored: Scored[], board: BoardRow[]): EnrichedPageData {
+  const base = pageData(snap, fit, scored, board);
+  const verdicts: Record<string, string> = {};
+  const peers: Record<string, LiveRow[]> = {};
+  for (const row of board) {
+    const s = scored[row.rank - 1]!;
+    verdicts[row.slug] = verdictFor(s, fit, row.rank);
+    peers[row.slug] = nearestPeers(s, snap);
   }
+  // The detail view reads one verdict and one peer table per row: refuse a
+  // board where any row would render without them rather than shipping it.
+  for (const row of board) {
+    if (!verdicts[row.slug] || verdicts[row.slug]!.trim().length < 50) {
+      throw new Error(`no verdict for ${row.slug}`);
+    }
+    if (!Array.isArray(peers[row.slug])) throw new Error(`no peers for ${row.slug}`);
+  }
+  return { ...base, verdicts, peers };
 }
 
-// The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+/** Write board.json, data.js, the dashboard, the screenshots and the dossier. */
+function writeOutputs(outDir: string, data: EnrichedPageData, board: BoardRow[]): void {
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+  fs.writeFileSync(path.join(outDir, 'data.js'), dataScript(data));
 
-process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
-);
+  const pageFiles = copyTree(path.join(root, 'dashboard'), path.join(outDir, 'dashboard'));
+  if (!pageFiles.includes('index.html')) fail('dashboard/ holds no index.html');
+  const shots = copyTree(path.join(root, 'screenshots'), path.join(outDir, 'screenshots'));
+  if (shots.length < 3) {
+    fail(`screenshots/ holds ${shots.length} image(s): hand in 3, the board, a detail view and a filtered view`);
+  }
+  const shotName = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+  for (const name of shots) {
+    if (!shotName.test(name)) fail(`screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters`);
+  }
+
+  // The dossier is written last: the scorer rebuilds it from this output and compares bytes.
+  fs.writeFileSync(
+    path.join(outDir, 'dossier.json'),
+    dossierLib.buildDossier(outDir, {
+      text_max_bytes: TEXT_CAP,
+      screenshots: { max: 4, max_bytes: 524_288 },
+      dashboard: { max_files: 400, max_bytes: 4_194_304 },
+    }),
+  );
+}
+
+/** The whole run: read, fit, rank, write. Returns its summary for the report. */
+function runPipeline(argv: string[]): RunSummary {
+  const inputGiven = flagValue(argv, 'input', '/input');
+  const snapshotPath = snapshotFile(inputGiven);
+  if (!fs.existsSync(snapshotPath)) {
+    fail(`no snapshot at ${snapshotPath}: pass --input <snapshot.json|directory> or mount the sealed /input`);
+  }
+  const outDir = flagValue(argv, 'output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
+
+  const snap = readSnap(fs.readFileSync(snapshotPath, 'utf8'));
+  const live = snap.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  if (live.length < 10) fail(`only ${live.length} traded protocols to fit on: the peer model needs at least 10`);
+  const fit = fitPeers(live, snap.protocols, snap.as_of);
+  const oddsModel: LogisticModel = fitLogistic(snap.protocols, snap.as_of, oddsCategories(snap.protocols));
+
+  const scored = rankBoard(snap, fit, oddsModel);
+  const plans = new Map(scored.map((s) => [s.proto.slug, farmSteps(s, fit)]));
+  const board = toBoardRows(scored, plans);
+  const problem = boardProblem(board, snap);
+  if (problem !== null) fail(`the model wrote a board the gate refuses: ${problem}`);
+
+  const data = buildPageData(snap, fit, scored, board);
+  writeOutputs(outDir, data, board);
+  return {
+    outDir,
+    snap,
+    fit,
+    board,
+    dossierBytes: fs.statSync(path.join(outDir, 'dossier.json')).size,
+    pageFiles: fs.readdirSync(path.join(outDir, 'dashboard')).length,
+    shots: fs.readdirSync(path.join(outDir, 'screenshots')).length,
+  };
+}
+
+/** Print the run's summary, with both fits and their validation. */
+function report(summary: RunSummary): void {
+  const { outDir, snap, fit, board } = summary;
+  const odds = fit.odds.validation;
+  const wf = odds.walkForward.map((w) => `${w.cutoff} AUC ${w.auc.toFixed(2)}`).join(', ');
+  process.stdout.write(
+    `token radar: ${snap.protocols.length} protocols scanned, ${snap.watchlist.length} on the watchlist, ` +
+      `${board.length} rows ranked from ${fit.liveCount} traded peers\n` +
+      `token radar: value log10(mcap) = ${fit.intercept.toFixed(3)} + ${fit.slope.toFixed(3)}*log10(TVL) ` +
+      `${fit.growthCoef >= 0 ? '+' : ''}${fit.growthCoef.toFixed(3)}*growth ${fit.ageCoef >= 0 ? '+' : ''}${fit.ageCoef.toFixed(3)}*log10(age+1)\n` +
+      `token radar: value held-out 5-fold median |log10| error ${fit.fittedMedianErr.toFixed(3)} ` +
+      `(mean ${fit.fittedMeanErr.toFixed(3)}) vs median-multiple baseline ${fit.baseMedianErr.toFixed(3)} ` +
+      `(mean ${fit.baseMeanErr.toFixed(3)})\n` +
+      `token radar: odds P(records a token), 5-fold AUC ${odds.auc.toFixed(3)} Brier ${odds.brier.toFixed(3)} ` +
+      `vs base-rate Brier ${odds.baseBrier.toFixed(3)} (base rate ${fit.odds.baseRate.toFixed(3)}), log loss ${odds.logloss.toFixed(3)}\n` +
+      `token radar: odds walk-forward (${wf}); implied value = value-if-launched x fitted odds\n` +
+      `token radar: every row carries a verdict and its nearest traded peers\n` +
+      `token radar: wrote ${path.join(outDir, 'board.json')}, ${path.join(outDir, 'data.js')}, ` +
+      `${path.join(outDir, 'dashboard')} (${summary.pageFiles} files), ${path.join(outDir, 'screenshots')} ` +
+      `(${summary.shots} images) and ${path.join(outDir, 'dossier.json')} (${summary.dossierBytes} bytes)\n`,
+  );
+}
+
+function main(): void {
+  report(runPipeline(process.argv.slice(2)));
+}
+
+main();
