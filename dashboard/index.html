@@ -3,12 +3,132 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar — pre-token protocols ranked by implied value</title>
+<title>Token Radar — pre-token protocols ranked by fitted expected value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<a class="skip" href="#board">Skip to the board</a>
-<main id="board" tabindex="-1" aria-busy="true"></main>
+<header class="mast">
+  <div class="mast-in">
+    <div>
+      <p class="kicker">Token radar · pre-token protocols</p>
+      <h1>Which protocol is worth farming next?</h1>
+      <p class="lede">Every protocol that records no token, ranked by its expected value: what its token would be worth if launched, times the fitted odds that it ever records a token. Both terms are fitted on the snapshot's own figures — nothing is asserted and no name is special-cased. Implied values are this entry's claim, never make.fun's.</p>
+    </div>
+    <dl class="mast-facts" id="mastFacts"></dl>
+  </div>
+</header>
+<nav class="tabs" aria-label="Views">
+  <button type="button" data-view="board" class="on" id="tabBoard">Board</button>
+  <button type="button" data-view="live" id="tabLive">Traded peers</button>
+  <button type="button" data-view="method" id="tabMethod">Model &amp; method</button>
+</nav>
+<main>
+  <section id="view-board" class="view on" aria-label="Ranked board">
+    <div class="stats" id="stats"></div>
+    <p class="cover" id="coverNote"></p>
+    <div class="chart-block">
+      <h2>Top 10 by expected value</h2>
+      <div class="chart" id="topChart" role="img" aria-label="Bar chart of the ten largest expected values"></div>
+      <p class="chart-note">Bars are the ten largest expected values on the board; the full ranked board follows below. Expected value is the value if launched times the fitted token odds.</p>
+    </div>
+    <form class="controls" id="controls" action="#" onsubmit="return false">
+      <label>Search <input id="q" type="search" placeholder="name or slug" autocomplete="off"></label>
+      <label>Category <select id="cat"><option value="">All categories</option></select></label>
+      <label>Chain <select id="chain"><option value="">All chains</option></select></label>
+      <label>Sort by
+        <select id="sort">
+          <option value="implied">Expected value</option>
+          <option value="odds">Token odds</option>
+          <option value="value">Value if launched</option>
+          <option value="tvl">TVL</option>
+          <option value="growth">7-day growth</option>
+          <option value="multiple">Expected / TVL</option>
+          <option value="age">Age</option>
+        </select>
+      </label>
+      <label class="check"><input id="watch" type="checkbox"> Watchlist only</label>
+    </form>
+    <p class="count" id="count"></p>
+    <div class="board-wrap">
+      <table class="board" id="board">
+        <thead><tr>
+          <th data-k="rank">#</th>
+          <th data-k="name">Protocol</th>
+          <th data-k="category">Category</th>
+          <th data-k="tvl">TVL</th>
+          <th data-k="growth">7d</th>
+          <th data-k="odds">Odds</th>
+          <th data-k="multiple">Exp / TVL</th>
+          <th data-k="implied">Expected value</th>
+          <th data-k="age">Age</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="hint">Click a row for its detail: why it ranks here, the model's arithmetic — value if launched, fitted token odds, expected value — its nearest traded peers and its eight-step farm plan.</p>
+    <article class="detail" id="detail" aria-live="polite"></article>
+  </section>
+  <section id="view-live" class="view" aria-label="Traded peers">
+    <h2>The traded peers the model is fitted on</h2>
+    <p class="sec-lede">These protocols already have a token, so the board shows the market's own value for them — their market cap — not a model's. They are the comparables: the value regression is fitted on <span id="liveN"></span> of them, and the category shifts come from their residuals. The odds model is fitted on all <span id="oddsN"></span> protocols in the snapshot, traded and pre-token alike. A pre-token protocol's detail view names the three traded peers in its own category whose TVL is closest to its own.</p>
+    <div class="board-wrap">
+      <table class="board" id="liveTable">
+        <thead><tr><th>Protocol</th><th>Category</th><th>TVL</th><th>Market cap</th><th>MCap / TVL</th><th>7d</th></tr></thead>
+        <tbody id="liveRows"></tbody>
+      </table>
+    </div>
+  </section>
+  <section id="view-method" class="view" aria-label="Model and method">
+    <h2>How the expected value is priced</h2>
+    <div class="method-grid">
+      <div class="card">
+        <h3>The value if launched</h3>
+        <p class="eq" id="equation"></p>
+        <p>Every coefficient is fitted on the snapshot's own traded protocols by ordinary least squares in log space — nothing is asserted and no name is special-cased. The slope under 1 says value grows slower than TVL: doubling a protocol's TVL lifts its value if launched by less than double. The growth coefficient is negative: a seven-day TVL spike that has not held predicts a lower multiple, so the model discounts hot money. Age enters in logs, so the first year matters more than the fifth.</p>
+      </div>
+      <div class="card">
+        <h3>The token odds</h3>
+        <p class="eq" id="oddsEquation"></p>
+        <p>The odds are a logistic regression fitted on all 758 protocols in the snapshot, labelled by whether the snapshot records a token for the protocol. The four snapshot figures — log TVL, seven-day growth, log age, log chain count — enter standardised, plus one dummy per category with at least ten protocols. The odds are what separate a big protocol that will probably never launch from one that probably will: in the snapshot itself, only 3% of Risk Curators record a token, against 33% of Basis Trading protocols.</p>
+        <p id="oddsNote"></p>
+      </div>
+    </div>
+    <div class="method-grid">
+      <div class="card">
+        <h3>Held-out validation — the value model</h3>
+        <p>Five-fold cross-validation on the traded set: the model is fitted on four fifths and asked to price the fifth it never saw. Errors are |log<sub>10</sub> error| against the true market cap.</p>
+        <table class="mini" id="validTable"></table>
+        <p id="validNote"></p>
+      </div>
+      <div class="card">
+        <h3>Held-out validation — the odds model</h3>
+        <p>Five-fold cross-validation on all 758 protocols, and walk-forward validation: the odds are fitted on protocols listed before a date and tested on those listed after it.</p>
+        <table class="mini" id="oddsTable"></table>
+        <p id="oddsValidNote"></p>
+      </div>
+    </div>
+    <div class="card">
+      <h3>How the board is built</h3>
+      <ol class="steps">
+        <li>The snapshot's <b id="scannedN"></b> protocols are scanned. A protocol is rankable when it records no token, is not a centralised exchange, a bridge, a canonical bridge, a liquid-staking or liquid-restaking product or a restaked-BTC product, is not a versioned pool, is not a wrapped or staked product of a token that already trades, and does not begin with an exchange's name. Bridges and staked forms stay off the board because the token they move already trades under another name — that is what takes the board from 222 rows to 198.</li>
+        <li>Every protocol on the snapshot's watchlist is ranked — the watchlist is the floor, never the ceiling — plus every other rankable protocol, <b id="boardN"></b> rows in all. The board covers <b id="coverN"></b> of the watchlist's protocols.</li>
+        <li>Each row's expected value is its value if launched times its fitted token odds. The odds are fitted, not asserted: the page shows the validation above, and each row's detail view shows its own odds beside its own value if launched.</li>
+        <li>Each row's farm plan is eight steps built from the protocol's own category, chains, TVL, age, seven-day move, fitted token odds, implied multiple against its category's traded median, and the fitted slopes — with a cost and a time on every step. The first step sizes the position from the expected value; the seventh names the numbers that would move the protocol's rank.</li>
+        <li>Each row also carries a verdict: which fitted term drives its value if launched, what its token odds say, how its multiple compares with its category's traded median, and what its seven-day move says — and the three traded peers in its category whose TVL is closest to its own.</li>
+        <li>The page renders with no network: all figures come from the data file written beside it by the same program that wrote the board.</li>
+      </ol>
+      <p class="fine">Source: <span id="srcNote"></span>. The snapshot carries no ranking, no implied value and no farm plan — deriving them is this entry's work. A protocol on the board records no token; that is not proof it has none.</p>
+    </div>
+    <div class="card">
+      <h3>Category effects — and how often each category records a token</h3>
+      <p>Each category's shift is its traded peers' mean residual, shrunk toward zero by peer count — a category with few peers barely moves the price. The median ratio beside it is the category's median market-cap / TVL among traded peers. The token rate is the share of the category's protocols that record a token in the snapshot — the raw material the odds model is fitted on.</p>
+      <div class="board-wrap"><table class="mini" id="catTable"></table></div>
+    </div>
+  </section>
+</main>
+<footer>
+  <p>Token Radar · model <span id="modelVer"></span> · snapshot as of <span id="asOf"></span> · Implied values are this entry's own claim. Farm at your own risk: never deposit what a lock-up would trap, and never pay to claim.</p>
+</footer>
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>
